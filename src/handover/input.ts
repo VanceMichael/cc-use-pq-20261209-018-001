@@ -98,6 +98,12 @@ export function readEdition(value: unknown): Edition {
   };
 }
 
+/** 更正 JSON 只列出发送方要替换的完整行程；原册身份由命令行所指明的原件绑定。 */
+export function readCorrection(value: unknown): Service[] {
+  const item = object(value, ['services']);
+  return rows(item.services, '更正行程', 1, limits.services).map(service);
+}
+
 function clock(value: unknown): { day: number; minute: number } {
   const item = object(value, ['day', 'minute']);
   return { day: date(item.day), minute: boundedInt(item.minute, 0, 1439, '本地分钟') };

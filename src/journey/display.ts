@@ -1,5 +1,5 @@
 import { absolute, clock, minutesPerDay, onServiceDay, operates, type Clock } from '../catalog/calendar.js';
-import { EditionBook, type EditionKey, type IndexedService } from '../catalog/edition-book.js';
+import { EditionBook, type CorrectionStatus, type EditionKey, type IndexedService } from '../catalog/edition-book.js';
 import { boundedInt, day, fail, limits, token, type Mark, type Service } from '../wire/types.js';
 
 export interface Window {
@@ -18,6 +18,8 @@ export interface SelectedJourney {
   readonly origin: number;
   readonly edition: EditionKey;
   readonly editionFingerprint: string;
+  /** 若该行程已按精简更正换版，则为所用更正来件的摘要。 */
+  readonly correctionFingerprint?: string;
   readonly source: { readonly index: number; readonly offset: number; readonly length: number; readonly digest: string };
   readonly boarding: Visit<'departure'>;
   readonly alighting: Visit<'arrival'>;
@@ -34,6 +36,8 @@ export interface WindowResult {
   readonly total: number;
   readonly entries: readonly SelectedJourney[];
   readonly editionNumbers: readonly number[];
+  /** 因收到多份不同更正而暂不能办理的行程，标明其所属原册。 */
+  readonly disputed: readonly CorrectionStatus[];
 }
 
 export function running(service: Service, origin: number): boolean {
@@ -59,6 +63,7 @@ function result(row: IndexedService, origin: number, left: number, right: number
     origin,
     edition: { issuer: edition.issuer, number: edition.number },
     editionFingerprint,
+    ...(row.correction ? { correctionFingerprint: row.correction.fingerprint } : {}),
     source: { index: frame.index, offset: frame.offset, length: frame.length, digest: frame.digest },
     boarding: { ...locate(board, left), departure: onServiceDay(origin, board.departure) },
     alighting: { ...locate(alight, right), arrival: onServiceDay(origin, alight.arrival) },
@@ -162,18 +167,31 @@ export function findJourneys(book: EditionBook, input: Window): WindowResult {
   const window = checkedWindow(input);
   const ranked = new OrderedJourneys(window.limit);
   const editionNumbers = new Set<number>();
+  const disputed: CorrectionStatus[] = [];
   for (let origin = Math.max(0, window.earliest.day - lookBehind); origin <= window.latest.day; origin += 1) {
     const edition = book.forDay(window.issuer, origin);
     if (!edition) {
       continue;
     }
     editionNumbers.add(edition.key.number);
+    // 争议行程不参与排序或领取，但仍在结果里说明其原册身份
+    for (const status of book.disputes(edition.key)) {
+      if (!disputed.some(item => item.editionFingerprint === status.editionFingerprint
+          && item.service === status.service)) {
+        disputed.push(status);
+      }
+    }
     const candidates = window.label === undefined ? book.all(edition.key) : book.forLabel(edition.key, window.label);
     for (const indexed of candidates) {
       fromService(indexed, origin, window, ranked);
     }
   }
-  return { entries: ranked.items, total: ranked.total, editionNumbers: [...editionNumbers].sort((a, b) => a - b) };
+  return {
+    entries: ranked.items,
+    total: ranked.total,
+    editionNumbers: [...editionNumbers].sort((a, b) => a - b),
+    disputed,
+  };
 }
 
 export interface JourneySelection {

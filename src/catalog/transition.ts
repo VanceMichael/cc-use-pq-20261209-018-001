@@ -1,4 +1,6 @@
-import { EditionBook, type EditionKey, type IndexedService } from './edition-book.js';
+import {
+  EditionBook, type CorrectionStatus, type EditionKey, type IndexedService,
+} from './edition-book.js';
 import { day, fail, type Mark } from '../wire/types.js';
 import { running } from '../journey/display.js';
 
@@ -26,6 +28,7 @@ export interface TransitionReport {
   readonly after: { day: number; key: EditionKey; fingerprint: string };
   readonly rows: readonly ServiceChange[];
   readonly reusedLabels: readonly LabelReuse[];
+  readonly disputed: readonly CorrectionStatus[];
 }
 
 function sameStations(left: readonly Mark[], right: readonly Mark[]): boolean {
@@ -111,11 +114,19 @@ export function compareEditions(book: EditionBook, input: Transition): Transitio
   }
   const left = indexed(book.all(input.previous), beforeDay);
   const right = indexed(book.all(input.next), afterDay);
-  const keys = [...new Set([...left.keys(), ...right.keys()])].sort();
+  // 争议行程不参与比较，以免把到达先后误当成换版结果
+  const disputed = [
+    ...book.disputes(input.previous), ...book.disputes(input.next),
+  ];
+  const blocked = new Set(disputed.map(item => item.service));
+  const keys = [...new Set([...left.keys(), ...right.keys()])]
+    .filter(id => !blocked.has(id))
+    .sort();
   return {
     before: { day: beforeDay, key: before.key, fingerprint: before.fingerprint },
     after: { day: afterDay, key: after.key, fingerprint: after.fingerprint },
     rows: keys.map(id => movement(id, left.get(id), right.get(id))),
     reusedLabels: labelReuse(left, right),
+    disputed,
   };
 }

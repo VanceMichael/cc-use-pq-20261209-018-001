@@ -9,9 +9,10 @@ import { cutover, earlier, issuer, later, oldLast } from '../examples/synthetic.
 import { EditionBook } from '../src/catalog/edition-book.js';
 import { readLocal, writeLocal } from '../src/handover/files.js';
 import { parseJson, readEdition, readReceiptRequest, readWindow } from '../src/handover/input.js';
-import { makeReceipt, verifyReceipt } from '../src/handover/receipt.js';
-import { Reader, digest, hexDigest } from '../src/wire/bytes.js';
+import { makeReceipt, receiptLimit, verifyReceipt } from '../src/handover/receipt.js';
+import { Reader, Writer, digest, hexDigest } from '../src/wire/bytes.js';
 import { encodeEdition } from '../src/wire/edition.js';
+import { limits } from '../src/wire/types.js';
 
 const destination = '夜间展台';
 const old = { issuer, number: 17 };
@@ -161,4 +162,113 @@ test('命令行从两册和查询回放至冻结领用件及切换报告', async
   assert.equal(bad.status, 1);
   assert.equal(JSON.parse(bad.stderr).code, 'missing');
   assert.deepEqual(JSON.parse(invoke('verify-receipt', receipt).stdout), JSON.parse(verified.stdout));
+});
+
+test('命令行可用整册绑定的一份精简更正换版并复核新旧展签', async context => {
+  const dir = await directory(context);
+  const [oldJson, oldPath, fixJson, fixPath, copiedFix, requestPath, legacy, fresh, otherJson, otherPath, status] =
+    ['old', 'old.bin', 'fix', 'fix.bin', 'fix-copy.bin', 'request', 'legacy', 'fresh', 'other', 'other.bin', 'status']
+      .map(name => join(dir, name));
+  await writeFile(oldJson, JSON.stringify(earlier()));
+  const corrected = earlier().services[0];
+  await writeFile(fixJson, JSON.stringify({
+    services: [{
+      ...corrected,
+      marks: [
+        corrected.marks[0],
+        { ...corrected.marks[1], arrival: 1470, departure: 1475 },
+        corrected.marks[2],
+      ],
+    }],
+  }));
+  await writeFile(requestPath, JSON.stringify(request));
+  await writeFile(otherJson, JSON.stringify(later()));
+  assert.equal(invoke('pack', oldJson, oldPath).status, 0);
+  assert.equal(invoke('pack', otherJson, otherPath).status, 0);
+  const legacyReceipt = invoke('make-receipt', requestPath, oldPath, legacy);
+  assert.equal(legacyReceipt.status, 0, legacyReceipt.stderr);
+  const made = invoke('correct', fixJson, oldPath, fixPath);
+  assert.equal(made.status, 0, made.stderr);
+  const inspection = JSON.parse(made.stdout);
+  assert.equal(inspection.target.number, 17);
+  assert.equal(inspection.frames.length, 1);
+  // 先前出具的旧展签仍可离线核对旧时刻
+  const oldProof = JSON.parse(invoke('verify-receipt', legacy).stdout);
+  assert.equal(oldProof.tickets[0].boarding.departure.minute, 15);
+  assert.deepEqual(oldProof.corrections, []);
+  // 新展签把精简更正的完整字节一并携带，远端无需再次领取整册
+  const freshReceipt = invoke('make-receipt', requestPath, oldPath, fixPath, fresh);
+  assert.equal(freshReceipt.status, 0, freshReceipt.stderr);
+  const freshProof = JSON.parse(freshReceipt.stdout);
+  assert.equal(freshProof.tickets[0].boarding.departure.minute, 35);
+  assert.deepEqual(freshProof.corrections, [inspection.fingerprint]);
+  assert.deepEqual(JSON.parse(invoke('verify-receipt', fresh).stdout), JSON.parse(freshReceipt.stdout));
+  // 未涉及行程仍以原册时刻办理
+  const otherPlan = join(dir, 'plan');
+  await writeFile(otherPlan, JSON.stringify({
+    issuer, from: 'HILL', to: 'YARD',
+    earliest: { day: oldLast, minute: 500 }, latest: { day: oldLast, minute: 700 },
+    label: 'Q017',
+  }));
+  const untouched = invoke('find', otherPlan, oldPath, fixPath);
+  assert.equal(untouched.status, 0, untouched.stderr);
+  assert.equal(JSON.parse(untouched.stdout).entries[0].printedLabel, 'Q017');
+  // 更正不能作用于另一册
+  const rejected = invoke('claim', fixPath, otherPath);
+  assert.equal(rejected.status, 1);
+  assert.equal(JSON.parse(rejected.stderr).code, 'missing');
+  assert.equal(JSON.parse(rejected.stderr).message.includes('17'), true);
+  // 重传同一内容的更正不增加版本
+  await writeFile(copiedFix, await readFile(fixPath));
+  assert.equal(invoke('claim', copiedFix, oldPath).status, 0);
+  const disputes = invoke('claim-status', oldPath, 'LIGHT');
+  assert.equal(disputes.status, 0, disputes.stderr);
+  assert.deepEqual(JSON.parse(disputes.stdout).disputes, []);
+});
+
+test('旧版交接件仍按原册离线核对，无需任何更正字节', () => {
+  const catalog = shelf();
+  const v2 = makeReceipt(catalog, request);
+  // 从当前交接件重建同一张旧版（v1）交接件：每张展签不带更正标记，也不携带更正段
+  const wrapper = new Reader(v2);
+  wrapper.magic(Buffer.from('XCVR'));
+  wrapper.u8();
+  wrapper.take(32);
+  const start = wrapper.position;
+  const body = wrapper.take(wrapper.remaining);
+  const reader = new Reader(body, start);
+  const issuerText = reader.text('发布单位', 24);
+  const number = reader.u32();
+  const destinationText = reader.text('领用展台', 96);
+  const sourceDigest = reader.take(32);
+  const count = reader.u8();
+  const rebuilt = new Writer(limits.packetBytes + 1024);
+  rebuilt.text(issuerText, 24).u32(number).text(destinationText, 96).push(sourceDigest).u8(count);
+  for (let index = 0; index < count; index += 1) {
+    rebuilt.u16(reader.u16())
+      .text(reader.text('行程', 24), 24)
+      .u8(reader.u8())
+      .u8(reader.u8())
+      .text(reader.text('展签', 18), 18)
+      .text(reader.text('上车站', 96), 96)
+      .text(reader.text('下车站', 96), 96)
+      .u16(reader.u16())
+      .u16(reader.u16())
+      .u32(reader.u32())
+      .u32(reader.u32())
+      .push(reader.take(32));
+    assert.equal(reader.u8(), 0);
+  }
+  reader.u8();
+  const length = reader.u32();
+  const source = reader.take(length);
+  reader.end();
+  assert.deepEqual(source, catalog.source(old));
+  rebuilt.u32(length).push(source);
+  const legacyBody = rebuilt.finish();
+  const legacy = new Writer(receiptLimit)
+    .push(Buffer.from('XCVR')).u8(1).push(digest(legacyBody)).push(legacyBody).finish();
+  const proof = verifyReceipt(legacy);
+  assert.equal(proof.tickets[0].boarding.departure.minute, 15);
+  assert.deepEqual(proof.corrections, []);
 });
